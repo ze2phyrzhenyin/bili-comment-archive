@@ -9,6 +9,7 @@ CommentApiStrategy = Literal["auto", "legacy_first"]
 TaskStatus = Literal["pending", "running", "success", "failed", "stopped"]
 BatchStatus = TaskStatus
 ExportFormat = Literal["csv", "json"]
+CookieSource = Literal["none", "runtime", "env"]
 
 
 class CreateTaskRequest(BaseModel):
@@ -30,6 +31,21 @@ class CreateBatchRequest(BaseModel):
     anonymize_author: bool = True
     batch_interval_seconds: int = Field(default=3, ge=2)
     max_concurrency: int = Field(default=1, ge=1, le=2)
+
+
+class SettingsOut(BaseModel):
+    bili_cookie_configured: bool
+    bili_cookie_source: CookieSource
+
+
+class SetBiliCookieRequest(BaseModel):
+    cookie: str = Field(..., min_length=1, max_length=8192)
+
+
+class BiliCookieTestOut(BaseModel):
+    ok: bool
+    message: str
+    is_login: bool | None = None
 
 
 class VideoOut(BaseModel):

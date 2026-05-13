@@ -11,6 +11,7 @@ import httpx
 
 
 PUBLIC_STOP_MESSAGE = "需要合法授权或接口不可用"
+NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
 WBI_MAIN_REPLY_URL = "https://api.bilibili.com/x/v2/reply/wbi/main"
 LEGACY_REPLY_URL = "https://api.bilibili.com/x/v2/reply"
@@ -45,6 +46,12 @@ class CommentPage:
     replies: list[dict[str, Any]]
     has_more: bool
     next_offset: str | None = None
+
+
+@dataclass(frozen=True)
+class NavStatus:
+    is_login: bool | None
+    uname: str | None
 
 
 def parse_bvid(value: str) -> str:
@@ -104,7 +111,7 @@ def _raise_for_bili_payload(payload: dict[str, Any]) -> None:
 
 
 class BiliClient:
-    def __init__(self) -> None:
+    def __init__(self, cookie: str | None = None) -> None:
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -113,9 +120,9 @@ class BiliClient:
             ),
             "Accept": "application/json, text/plain, */*",
         }
-        cookie = os.getenv("BILI_COOKIE")
-        if cookie:
-            headers["Cookie"] = cookie
+        cookie_header = cookie if cookie is not None else os.getenv("BILI_COOKIE")
+        if cookie_header:
+            headers["Cookie"] = cookie_header
         self._client = httpx.AsyncClient(headers=headers, timeout=15.0)
 
     async def __aenter__(self) -> "BiliClient":
@@ -188,6 +195,17 @@ class BiliClient:
         owner = data.get("owner")
         owner_name = owner.get("name") if isinstance(owner, dict) else None
         return VideoInfo(bvid=bvid, aid=int(aid), title=str(title), owner_name=owner_name)
+
+    async def get_nav_status(self) -> NavStatus:
+        payload = await self._get_json(NAV_URL, params={}, referer="https://www.bilibili.com/")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BiliAPIError("账号状态接口返回格式异常")
+
+        is_login_raw = data.get("isLogin")
+        is_login = bool(is_login_raw) if is_login_raw is not None else None
+        uname = data.get("uname")
+        return NavStatus(is_login=is_login, uname=str(uname) if uname else None)
 
     async def fetch_wbi_main_comments(
         self,

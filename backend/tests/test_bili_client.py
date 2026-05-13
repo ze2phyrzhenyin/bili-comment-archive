@@ -1,6 +1,8 @@
+import asyncio
+
 import pytest
 
-from app.bili_client import parse_bvid
+from app.bili_client import BiliClient, parse_bvid
 
 
 @pytest.mark.parametrize(
@@ -19,3 +21,10 @@ def test_parse_bvid_rejects_invalid_input() -> None:
     with pytest.raises(ValueError):
         parse_bvid("https://example.com/video/123")
 
+
+def test_bili_client_accepts_explicit_cookie() -> None:
+    client = BiliClient(cookie="SESSDATA=abc; bili_jct=def")
+    try:
+        assert client._client.headers["Cookie"] == "SESSDATA=abc; bili_jct=def"
+    finally:
+        asyncio.run(client.aclose())

@@ -1,6 +1,7 @@
 export type SortMode = "time" | "hot";
 export type CommentApiStrategy = "auto" | "legacy_first";
 export type TaskStatus = "pending" | "running" | "success" | "failed" | "stopped";
+export type CookieSource = "none" | "runtime" | "env";
 
 export interface CreateTaskPayload {
   video_url_or_bvid: string;
@@ -21,6 +22,21 @@ export interface CreateBatchPayload {
   anonymize_author: boolean;
   batch_interval_seconds: number;
   max_concurrency: number;
+}
+
+export interface Settings {
+  bili_cookie_configured: boolean;
+  bili_cookie_source: CookieSource;
+}
+
+export interface SetBiliCookiePayload {
+  cookie: string;
+}
+
+export interface BiliCookieTestResult {
+  ok: boolean;
+  message: string;
+  is_login: boolean | null;
 }
 
 export interface Video {
@@ -119,6 +135,25 @@ export function createTask(payload: CreateTaskPayload): Promise<CrawlTask> {
     method: "POST",
     body: JSON.stringify(payload)
   });
+}
+
+export function getSettings(): Promise<Settings> {
+  return request<Settings>("/api/settings");
+}
+
+export function setBiliCookie(payload: SetBiliCookiePayload): Promise<Settings> {
+  return request<Settings>("/api/settings/bili-cookie", {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
+}
+
+export function clearBiliCookie(): Promise<Settings> {
+  return request<Settings>("/api/settings/bili-cookie", { method: "DELETE" });
+}
+
+export function testBiliCookie(): Promise<BiliCookieTestResult> {
+  return request<BiliCookieTestResult>("/api/settings/bili-cookie/test", { method: "POST" });
 }
 
 export function createBatch(payload: CreateBatchPayload): Promise<BatchDetail> {

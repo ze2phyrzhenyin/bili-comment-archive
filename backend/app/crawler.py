@@ -143,7 +143,7 @@ def _remaining_capacity(task: CrawlTask, replies: Sequence[Mapping[str, Any]]) -
     return max(task.max_comments - task.fetched_count, 0)
 
 
-async def run_crawl_task(task_id: int, *, resolve_video: bool = False) -> None:
+async def run_crawl_task(task_id: int, *, resolve_video: bool = False, cookie: str | None = None) -> None:
     db = SessionLocal()
     try:
         task = db.get(CrawlTask, task_id)
@@ -172,7 +172,8 @@ async def run_crawl_task(task_id: int, *, resolve_video: bool = False) -> None:
         db.commit()
 
         try:
-            async with BiliClient() as client:
+            client_kwargs = {"cookie": cookie} if cookie is not None else {}
+            async with BiliClient(**client_kwargs) as client:
                 if resolve_video:
                     try:
                         info = await client.get_video_info(video.bvid)
@@ -200,7 +201,7 @@ async def run_crawl_task(task_id: int, *, resolve_video: bool = False) -> None:
         db.close()
 
 
-async def run_batch(batch_id: int) -> None:
+async def run_batch(batch_id: int, *, cookie: str | None = None) -> None:
     db = SessionLocal()
     try:
         batch = db.get(Batch, batch_id)
@@ -225,20 +226,27 @@ async def run_batch(batch_id: int) -> None:
         db.close()
 
     if max_concurrency <= 1:
-        await _run_batch_serial(batch_id=batch_id, task_ids=task_ids, interval=interval)
+        await _run_batch_serial(batch_id=batch_id, task_ids=task_ids, interval=interval, cookie=cookie)
     else:
-        await _run_batch_concurrent(batch_id=batch_id, task_ids=task_ids, interval=interval, max_concurrency=max_concurrency)
+        await _run_batch_concurrent(
+            batch_id=batch_id,
+            task_ids=task_ids,
+            interval=interval,
+            max_concurrency=max_concurrency,
+            cookie=cookie,
+        )
 
     _finalize_batch(batch_id)
 
 
-async def _run_batch_serial(*, batch_id: int, task_ids: list[int], interval: int) -> None:
+async def _run_batch_serial(*, batch_id: int, task_ids: list[int], interval: int, cookie: str | None) -> None:
     for index, task_id in enumerate(task_ids):
         if _batch_stop_requested(batch_id):
             _stop_pending_batch_tasks(batch_id)
             break
 
-        await run_crawl_task(task_id, resolve_video=True)
+        crawl_kwargs = {"cookie": cookie} if cookie is not None else {}
+        await run_crawl_task(task_id, resolve_video=True, **crawl_kwargs)
         _refresh_batch_counts_by_id(batch_id)
 
         if index < len(task_ids) - 1 and not _batch_stop_requested(batch_id):
@@ -251,6 +259,7 @@ async def _run_batch_concurrent(
     task_ids: list[int],
     interval: int,
     max_concurrency: int,
+    cookie: str | None,
 ) -> None:
     queue: asyncio.Queue[int] = asyncio.Queue()
     for task_id in task_ids:
@@ -281,7 +290,8 @@ async def _run_batch_concurrent(
             try:
                 await wait_for_start_slot()
                 if not _batch_stop_requested(batch_id):
-                    await run_crawl_task(task_id, resolve_video=True)
+                    crawl_kwargs = {"cookie": cookie} if cookie is not None else {}
+                    await run_crawl_task(task_id, resolve_video=True, **crawl_kwargs)
                 _refresh_batch_counts_by_id(batch_id)
             finally:
                 queue.task_done()

@@ -2,19 +2,25 @@ import { FormEvent, useEffect, useMemo, useState } from "react";
 import {
   Batch,
   BatchDetail,
+  CookieSource,
   CommentApiStrategy,
   CommentItem,
   CrawlTask,
+  Settings,
   SortMode,
   batchExportUrl,
+  clearBiliCookie,
   createBatch,
   createTask,
   exportUrl,
   getBatch,
+  getSettings,
   listBatches,
   listComments,
   listTasks,
-  stopBatch
+  setBiliCookie,
+  stopBatch,
+  testBiliCookie
 } from "./api";
 
 const statusText: Record<CrawlTask["status"], string> = {
@@ -23,6 +29,12 @@ const statusText: Record<CrawlTask["status"], string> = {
   success: "成功",
   failed: "失败",
   stopped: "已停止"
+};
+
+const cookieSourceText: Record<CookieSource, string> = {
+  none: "未配置",
+  runtime: "已配置",
+  env: "来自环境变量"
 };
 
 const COMMENT_PAGE_SIZE = 20;
@@ -106,6 +118,10 @@ export default function App() {
   const [message, setMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [batchLoading, setBatchLoading] = useState(false);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [cookieInput, setCookieInput] = useState("");
+  const [cookieLoading, setCookieLoading] = useState(false);
+  const [cookieTesting, setCookieTesting] = useState(false);
 
   const selectedTask = useMemo(
     () => tasks.find((task) => task.id === selectedTaskId) ?? null,
@@ -134,7 +150,12 @@ export default function App() {
     }
   }
 
+  async function refreshSettings() {
+    setSettings(await getSettings());
+  }
+
   useEffect(() => {
+    refreshSettings().catch((error: unknown) => setMessage(error instanceof Error ? error.message : "加载设置失败"));
     refreshBatches().catch((error: unknown) => setMessage(error instanceof Error ? error.message : "加载批次失败"));
     refreshTasks().catch((error: unknown) => setMessage(error instanceof Error ? error.message : "加载任务失败"));
     const timer = window.setInterval(() => {
@@ -235,6 +256,50 @@ export default function App() {
     }
   }
 
+  async function handleSaveCookie(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setCookieLoading(true);
+    setMessage(null);
+    try {
+      const nextSettings = await setBiliCookie({ cookie: cookieInput });
+      setSettings(nextSettings);
+      setCookieInput("");
+      setMessage("Cookie 已保存到本地运行时内存");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "保存 Cookie 失败");
+    } finally {
+      setCookieLoading(false);
+    }
+  }
+
+  async function handleClearCookie() {
+    setCookieLoading(true);
+    setMessage(null);
+    try {
+      const nextSettings = await clearBiliCookie();
+      setSettings(nextSettings);
+      setCookieInput("");
+      setMessage(nextSettings.bili_cookie_source === "env" ? "已清除页面 Cookie，当前使用环境变量" : "Cookie 已清除");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "清除 Cookie 失败");
+    } finally {
+      setCookieLoading(false);
+    }
+  }
+
+  async function handleTestCookie() {
+    setCookieTesting(true);
+    setMessage(null);
+    try {
+      const result = await testBiliCookie();
+      setMessage(result.message);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "测试 Cookie 失败");
+    } finally {
+      setCookieTesting(false);
+    }
+  }
+
   return (
     <main className="app">
       <section className="workspace">
@@ -244,6 +309,45 @@ export default function App() {
             <p>只采集公开可访问视频的一级评论，遇到鉴权或风控信号会停止任务。</p>
           </div>
         </header>
+
+        <section className="panel credential-panel">
+          <div className="credential-status">
+            <div>
+              <h2>访问凭据</h2>
+              <p>状态：{settings ? cookieSourceText[settings.bili_cookie_source] : "加载中"}</p>
+            </div>
+            <div className="credential-actions">
+              <button
+                type="button"
+                onClick={handleTestCookie}
+                disabled={cookieTesting || !settings?.bili_cookie_configured}
+              >
+                {cookieTesting ? "测试中" : "测试"}
+              </button>
+              <button
+                type="button"
+                onClick={handleClearCookie}
+                disabled={cookieLoading || !settings?.bili_cookie_configured || settings.bili_cookie_source === "env"}
+              >
+                清除
+              </button>
+            </div>
+          </div>
+          <form className="credential-form" onSubmit={handleSaveCookie}>
+            <label className="field cookie-field">
+              <span>B 站 Cookie</span>
+              <textarea
+                value={cookieInput}
+                onChange={(event) => setCookieInput(event.target.value)}
+                placeholder="SESSDATA=...; bili_jct=...; DedeUserID=..."
+                rows={3}
+              />
+            </label>
+            <button className="primary" type="submit" disabled={cookieLoading || !cookieInput.trim()}>
+              {cookieLoading ? "保存中" : "保存"}
+            </button>
+          </form>
+        </section>
 
         <form className="panel form" onSubmit={handleSubmit}>
           <label className="field wide">

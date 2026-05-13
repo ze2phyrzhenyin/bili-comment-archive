@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -20,7 +22,19 @@ from app.exporter import (
 )
 from app.models import Batch, Comment, CrawlTask, Video, utc_now
 from app.repository import get_or_create_placeholder_video, upsert_video_info
-from app.schemas import BatchDetailOut, BatchOut, CommentPageOut, CreateBatchRequest, CreateTaskRequest, ExportFormat, TaskOut
+from app.runtime_settings import clear_runtime_bili_cookie, get_bili_cookie, get_bili_cookie_status, set_runtime_bili_cookie
+from app.schemas import (
+    BatchDetailOut,
+    BatchOut,
+    BiliCookieTestOut,
+    CommentPageOut,
+    CreateBatchRequest,
+    CreateTaskRequest,
+    ExportFormat,
+    SetBiliCookieRequest,
+    SettingsOut,
+    TaskOut,
+)
 
 
 app = FastAPI(title="哔评录（Bili Comment Archive）", version="0.1.0")
@@ -51,6 +65,54 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def _settings_response() -> SettingsOut:
+    status = get_bili_cookie_status()
+    return SettingsOut(bili_cookie_configured=status.configured, bili_cookie_source=status.source)
+
+
+@app.get("/api/settings", response_model=SettingsOut)
+def get_settings() -> SettingsOut:
+    return _settings_response()
+
+
+@app.post("/api/settings/bili-cookie", response_model=SettingsOut)
+def set_bili_cookie(payload: SetBiliCookieRequest) -> SettingsOut:
+    try:
+        set_runtime_bili_cookie(payload.cookie)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _settings_response()
+
+
+@app.delete("/api/settings/bili-cookie", response_model=SettingsOut)
+def delete_bili_cookie() -> SettingsOut:
+    clear_runtime_bili_cookie()
+    return _settings_response()
+
+
+@app.post("/api/settings/bili-cookie/test", response_model=BiliCookieTestOut)
+async def test_bili_cookie() -> BiliCookieTestOut:
+    cookie = get_bili_cookie()
+    if not cookie:
+        raise HTTPException(status_code=400, detail="尚未配置 Cookie")
+
+    try:
+        async with BiliClient(cookie=cookie) as client:
+            status = await client.get_nav_status()
+    except BiliComplianceStop as exc:
+        raise HTTPException(status_code=503, detail=PUBLIC_STOP_MESSAGE) from exc
+    except BiliAPIError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if status.is_login is True:
+        message = "Cookie 可访问接口，当前处于登录状态"
+    elif status.is_login is False:
+        message = "Cookie 可访问接口，但未确认登录状态"
+    else:
+        message = "Cookie 可访问接口"
+    return BiliCookieTestOut(ok=True, message=message, is_login=status.is_login)
+
+
 @app.post("/api/tasks", response_model=TaskOut)
 async def create_task(
     payload: CreateTaskRequest,
@@ -62,8 +124,9 @@ async def create_task(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    cookie = get_bili_cookie()
     try:
-        async with BiliClient() as client:
+        async with BiliClient(cookie=cookie) as client:
             video_info = await client.get_video_info(bvid)
     except BiliComplianceStop as exc:
         raise HTTPException(status_code=503, detail=PUBLIC_STOP_MESSAGE) from exc
@@ -89,7 +152,7 @@ async def create_task(
     db.refresh(task)
     task.video = video
 
-    background_tasks.add_task(run_crawl_task, task.id)
+    background_tasks.add_task(run_crawl_task, task.id, cookie=cookie)
     return task
 
 
@@ -126,6 +189,7 @@ def create_batch(
         raise HTTPException(status_code=400, detail="请至少输入一个有效的 BV 号或视频 URL")
 
     name = payload.name.strip() if payload.name and payload.name.strip() else f"批次 {utc_now().strftime('%Y%m%d-%H%M%S')}"
+    cookie = get_bili_cookie()
     batch = Batch(
         name=name,
         status="pending",
@@ -152,7 +216,7 @@ def create_batch(
         )
 
     db.commit()
-    background_tasks.add_task(run_batch, batch.id)
+    background_tasks.add_task(run_batch, batch.id, cookie=cookie)
     return _get_batch_or_404(db, batch.id)
 
 
@@ -317,3 +381,12 @@ def _get_batch_or_404(db: Session, batch_id: int) -> Batch:
     if batch is None:
         raise HTTPException(status_code=404, detail="批次不存在")
     return batch
+
+
+def _mount_frontend_if_available() -> None:
+    frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if frontend_dist.exists():
+        app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")
+
+
+_mount_frontend_if_available()

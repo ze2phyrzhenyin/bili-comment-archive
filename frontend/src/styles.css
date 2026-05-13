@@ -136,6 +136,55 @@ button,
   opacity: 0.65;
 }
 
+.credential-panel {
+  margin-bottom: 16px;
+  padding: 16px;
+}
+
+.credential-status,
+.credential-form,
+.credential-actions {
+  display: flex;
+  gap: 12px;
+}
+
+.credential-status {
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.credential-status h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.credential-status p {
+  margin: 6px 0 0;
+  color: #64748b;
+}
+
+.credential-actions {
+  align-items: center;
+}
+
+.credential-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.credential-form {
+  align-items: flex-end;
+  margin-top: 14px;
+}
+
+.cookie-field {
+  flex: 1;
+}
+
+.cookie-field textarea {
+  min-height: 86px;
+}
+
 .notice {
   margin: 14px 0;
   padding: 12px 14px;
@@ -413,7 +462,9 @@ textarea {
   }
 
   .batch-head,
-  .batch-detail {
+  .batch-detail,
+  .credential-status,
+  .credential-form {
     align-items: stretch;
     flex-direction: column;
   }

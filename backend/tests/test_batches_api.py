@@ -21,7 +21,7 @@ def test_create_batch_api_dedupes_inputs(monkeypatch, tmp_path) -> None:
         finally:
             db.close()
 
-    async def noop_run_batch(batch_id: int) -> None:
+    async def noop_run_batch(batch_id: int, *, cookie: str | None = None) -> None:
         return None
 
     monkeypatch.setattr(main_module, "run_batch", noop_run_batch)
@@ -53,4 +53,3 @@ def test_create_batch_api_dedupes_inputs(monkeypatch, tmp_path) -> None:
     assert payload["total_count"] == 1
     assert len(payload["tasks"]) == 1
     assert payload["tasks"][0]["video"]["bvid"] == "BV1xx411c7mD"
-
