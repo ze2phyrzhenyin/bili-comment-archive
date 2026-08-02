@@ -42,6 +42,10 @@ class SetBiliCookieRequest(BaseModel):
     cookie: str = Field(..., min_length=1, max_length=8192)
 
 
+class TestBiliCookieRequest(BaseModel):
+    cookie: str | None = Field(default=None, min_length=1, max_length=8192)
+
+
 class BiliCookieTestOut(BaseModel):
     ok: bool
     message: str

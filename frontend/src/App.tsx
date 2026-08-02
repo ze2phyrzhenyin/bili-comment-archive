@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { ButtonHTMLAttributes, FormEvent, ReactNode, useEffect, useMemo, useState } from "react";
 import {
   Batch,
   BatchDetail,
@@ -22,32 +22,32 @@ import {
   stopBatch,
   testBiliCookie
 } from "./api";
-
-const statusText: Record<CrawlTask["status"], string> = {
-  pending: "等待中",
-  running: "采集中",
-  success: "成功",
-  failed: "失败",
-  stopped: "已停止"
-};
-
-const cookieSourceText: Record<CookieSource, string> = {
-  none: "未配置",
-  runtime: "已配置",
-  env: "来自环境变量"
-};
+import { MessageKey, translateSystemMessage, useI18n } from "./i18n";
 
 const COMMENT_PAGE_SIZE = 20;
 const BV_PATTERN = /(BV[0-9A-Za-z]{10})/;
-const errorSourceText: Record<string, string> = {
-  video_info: "视频信息接口",
-  wbi_main: "当前懒加载接口",
-  legacy: "旧翻页接口",
-  comment_area: "评论区",
-  batch: "批次控制",
-  task: "任务执行",
-  video_record: "视频记录"
+
+const FIXED_COMMENT_API_STRATEGY: CommentApiStrategy = "legacy_first";
+const FIXED_REQUEST_INTERVAL_SECONDS = 2;
+const FIXED_BATCH_INTERVAL_SECONDS = 3;
+const FIXED_MAX_CONCURRENCY = 1;
+
+
+interface CookieFields {
+  sessdata: string;
+  biliJct: string;
+  dedeUserId: string;
+  extra: string;
+}
+
+const EMPTY_COOKIE_FIELDS: CookieFields = {
+  sessdata: "",
+  biliJct: "",
+  dedeUserId: "",
+  extra: ""
 };
+
+const EXTRA_COOKIE_FIELD_NAMES = new Set(["SESSDATA", "bili_jct", "DedeUserID"]);
 
 interface ParsedBatchInput {
   bvids: string[];
@@ -55,18 +55,20 @@ interface ParsedBatchInput {
   errors: Array<{ line: number; value: string }>;
 }
 
-function formatTime(value: string | null): string {
+function formatTime(value: string | null, locale: string): string {
   if (!value) return "-";
-  return new Date(value).toLocaleString();
+  return new Date(value).toLocaleString(locale);
 }
 
-function formatUnixTime(value: number | null): string {
+function formatUnixTime(value: number | null, locale: string): string {
   if (!value) return "-";
-  return new Date(value * 1000).toLocaleString();
+  return new Date(value * 1000).toLocaleString(locale);
 }
 
-function formatTaskProgress(task: CrawlTask): string {
-  return task.max_comments === 0 ? `${task.fetched_count}/全部` : `${task.fetched_count}/${task.max_comments}`;
+function formatTaskProgress(task: CrawlTask, locale: string): string {
+  return task.max_comments === 0
+    ? locale === "en" ? `${task.fetched_count}/all` : `${task.fetched_count}/全部`
+    : `${task.fetched_count}/${task.max_comments}`;
 }
 
 function parseBatchInputText(value: string): ParsedBatchInput {
@@ -95,16 +97,47 @@ function parseBatchInputText(value: string): ParsedBatchInput {
   return { bvids, duplicates, errors };
 }
 
+function updateCookieField(fields: CookieFields, key: keyof CookieFields, value: string): CookieFields {
+  return { ...fields, [key]: value };
+}
+
+function buildBiliCookie(fields: CookieFields): string {
+  const parts = [
+    ["SESSDATA", fields.sessdata],
+    ["bili_jct", fields.biliJct],
+    ["DedeUserID", fields.dedeUserId]
+  ]
+    .map(([name, value]) => `${name}=${value.trim()}`)
+    .filter((part) => !part.endsWith("="));
+
+  const extraParts = fields.extra
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .filter((part) => {
+      const name = part.split("=", 1)[0]?.trim();
+      return name ? !EXTRA_COOKIE_FIELD_NAMES.has(name) : false;
+    });
+
+  return [...parts, ...extraParts].join("; ");
+}
+
+function getMissingCookieFields(fields: CookieFields): string[] {
+  const missing: string[] = [];
+  if (!fields.sessdata.trim()) missing.push("SESSDATA");
+  if (!fields.biliJct.trim()) missing.push("bili_jct");
+  if (!fields.dedeUserId.trim()) missing.push("DedeUserID");
+  return missing;
+}
+
 export default function App() {
+  const { locale, setLocale, t } = useI18n();
   const [videoInput, setVideoInput] = useState("");
+  const [collectMode, setCollectMode] = useState<"single" | "batch">("single");
   const [batchName, setBatchName] = useState("");
   const [batchInput, setBatchInput] = useState("");
-  const [batchIntervalSeconds, setBatchIntervalSeconds] = useState(3);
-  const [maxConcurrency, setMaxConcurrency] = useState(1);
   const [maxComments, setMaxComments] = useState(200);
   const [sortMode, setSortMode] = useState<SortMode>("time");
-  const [commentApiStrategy, setCommentApiStrategy] = useState<CommentApiStrategy>("auto");
-  const [intervalSeconds, setIntervalSeconds] = useState(2);
   const [anonymizeAuthor, setAnonymizeAuthor] = useState(true);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [batchFilterId, setBatchFilterId] = useState<number | null>(null);
@@ -119,9 +152,34 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [batchLoading, setBatchLoading] = useState(false);
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [cookieInput, setCookieInput] = useState("");
+  const [cookieFields, setCookieFields] = useState<CookieFields>(EMPTY_COOKIE_FIELDS);
   const [cookieLoading, setCookieLoading] = useState(false);
   const [cookieTesting, setCookieTesting] = useState(false);
+
+  const statusText: Record<CrawlTask["status"], string> = {
+    pending: t("status.pending"),
+    running: t("status.running"),
+    success: t("status.success"),
+    failed: t("status.failed"),
+    stopped: t("status.stopped")
+  };
+  const cookieSourceText: Record<CookieSource, string> = {
+    none: t("credential.none"),
+    runtime: t("credential.runtime"),
+    env: t("credential.env")
+  };
+  const sourceKey: Record<string, MessageKey> = {
+    video_info: "source.video_info",
+    wbi_main: "source.wbi_main",
+    legacy: "source.legacy",
+    comment_area: "source.comment_area",
+    batch: "source.batch",
+    task: "source.task",
+    video_record: "source.video_record"
+  };
+  const errorSourceText = (source: string) => sourceKey[source] ? t(sourceKey[source]) : source;
+  const presentError = (error: unknown, fallback: MessageKey) =>
+    error instanceof Error ? translateSystemMessage(error.message, locale) : t(fallback);
 
   const selectedTask = useMemo(
     () => tasks.find((task) => task.id === selectedTaskId) ?? null,
@@ -155,15 +213,15 @@ export default function App() {
   }
 
   useEffect(() => {
-    refreshSettings().catch((error: unknown) => setMessage(error instanceof Error ? error.message : "加载设置失败"));
-    refreshBatches().catch((error: unknown) => setMessage(error instanceof Error ? error.message : "加载批次失败"));
-    refreshTasks().catch((error: unknown) => setMessage(error instanceof Error ? error.message : "加载任务失败"));
+    refreshSettings().catch((error: unknown) => setMessage(presentError(error, "message.loadSettingsFailed")));
+    refreshBatches().catch((error: unknown) => setMessage(presentError(error, "message.loadBatchesFailed")));
+    refreshTasks().catch((error: unknown) => setMessage(presentError(error, "message.loadTasksFailed")));
     const timer = window.setInterval(() => {
       refreshBatches().catch(() => undefined);
       refreshTasks().catch(() => undefined);
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [batchFilterId]);
+  }, [batchFilterId, locale]);
 
   useEffect(() => {
     if (selectedTaskId === null) {
@@ -176,8 +234,8 @@ export default function App() {
         setComments(page.items);
         setCommentTotal(page.total);
       })
-      .catch((error: unknown) => setMessage(error instanceof Error ? error.message : "加载评论失败"));
-  }, [selectedTaskId, search, commentPage, tasks]);
+      .catch((error: unknown) => setMessage(presentError(error, "message.loadCommentsFailed")));
+  }, [selectedTaskId, search, commentPage, tasks, locale]);
 
   useEffect(() => {
     setCommentPage(1);
@@ -192,16 +250,16 @@ export default function App() {
         video_url_or_bvid: videoInput.trim(),
         max_comments: maxComments,
         sort_mode: sortMode,
-        comment_api_strategy: commentApiStrategy,
-        request_interval_seconds: intervalSeconds,
+        comment_api_strategy: FIXED_COMMENT_API_STRATEGY,
+        request_interval_seconds: FIXED_REQUEST_INTERVAL_SECONDS,
         anonymize_author: anonymizeAuthor
       });
       setVideoInput("");
       setSelectedTaskId(task.id);
       await refreshTasks();
-      setMessage(`任务 #${task.id} 已创建`);
+      setMessage(locale === "en" ? `Task #${task.id} created` : `任务 #${task.id} 已创建`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "创建任务失败");
+      setMessage(presentError(error, "message.createTaskFailed"));
     } finally {
       setLoading(false);
     }
@@ -213,30 +271,30 @@ export default function App() {
     setMessage(null);
     try {
       if (parsedBatchInput.errors.length > 0) {
-        throw new Error(`批量输入中有 ${parsedBatchInput.errors.length} 行无法识别`);
+        throw new Error(locale === "en" ? `${parsedBatchInput.errors.length} batch lines could not be recognized` : `批量输入中有 ${parsedBatchInput.errors.length} 行无法识别`);
       }
       if (parsedBatchInput.bvids.length === 0) {
-        throw new Error("请至少输入一个有效的 BV 号或视频 URL");
+        throw new Error(t("message.invalidBatch"));
       }
       const batch = await createBatch({
         name: batchName.trim() || undefined,
         video_url_or_bvids: parsedBatchInput.bvids,
         max_comments: maxComments,
         sort_mode: sortMode,
-        comment_api_strategy: commentApiStrategy,
-        request_interval_seconds: intervalSeconds,
+        comment_api_strategy: FIXED_COMMENT_API_STRATEGY,
+        request_interval_seconds: FIXED_REQUEST_INTERVAL_SECONDS,
         anonymize_author: anonymizeAuthor,
-        batch_interval_seconds: batchIntervalSeconds,
-        max_concurrency: maxConcurrency
+        batch_interval_seconds: FIXED_BATCH_INTERVAL_SECONDS,
+        max_concurrency: FIXED_MAX_CONCURRENCY
       });
       setBatchInput("");
       setBatchName("");
       setBatchFilterId(batch.id);
       await refreshBatches(batch.id);
       await refreshTasks(batch.id);
-      setMessage(`批次 #${batch.id} 已创建，共 ${batch.total_count} 个任务`);
+      setMessage(locale === "en" ? `Batch #${batch.id} created with ${batch.total_count} tasks` : `批次 #${batch.id} 已创建，共 ${batch.total_count} 个任务`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "创建批次失败");
+      setMessage(presentError(error, "message.createBatchFailed"));
     } finally {
       setBatchLoading(false);
     }
@@ -250,23 +308,31 @@ export default function App() {
       setBatchDetail(batch);
       await refreshBatches(batchFilterId);
       await refreshTasks(batchFilterId);
-      setMessage(`批次 #${batch.id} 已停止`);
+      setMessage(locale === "en" ? `Batch #${batch.id} stopped` : `批次 #${batch.id} 已停止`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "停止批次失败");
+      setMessage(presentError(error, "message.stopBatchFailed"));
     }
   }
 
   async function handleSaveCookie(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const missingFields = getMissingCookieFields(cookieFields);
+    if (missingFields.length > 0) {
+      setMessage(locale === "en" ? `Complete ${missingFields.join(", ")} first` : `请先填写 ${missingFields.join("、")}`);
+      return;
+    }
+
+    const cookie = buildBiliCookie(cookieFields);
     setCookieLoading(true);
     setMessage(null);
     try {
-      const nextSettings = await setBiliCookie({ cookie: cookieInput });
+      const testResult = await testBiliCookie({ cookie });
+      const nextSettings = await setBiliCookie({ cookie });
       setSettings(nextSettings);
-      setCookieInput("");
-      setMessage("Cookie 已保存到本地运行时内存");
+      setCookieFields(EMPTY_COOKIE_FIELDS);
+      setMessage(locale === "en" ? "Credentials tested and saved. Collection can begin." : `${testResult.message}，已保存，可以开始采集`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "保存 Cookie 失败");
+      setMessage(presentError(error, "message.cookieSaveFailed"));
     } finally {
       setCookieLoading(false);
     }
@@ -278,10 +344,10 @@ export default function App() {
     try {
       const nextSettings = await clearBiliCookie();
       setSettings(nextSettings);
-      setCookieInput("");
-      setMessage(nextSettings.bili_cookie_source === "env" ? "已清除页面 Cookie，当前使用环境变量" : "Cookie 已清除");
+      setCookieFields(EMPTY_COOKIE_FIELDS);
+      setMessage(nextSettings.bili_cookie_source === "env" ? t("message.cookieClearedEnv") : t("message.cookieCleared"));
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "清除 Cookie 失败");
+      setMessage(presentError(error, "message.cookieClearFailed"));
     } finally {
       setCookieLoading(false);
     }
@@ -292,9 +358,9 @@ export default function App() {
     setMessage(null);
     try {
       const result = await testBiliCookie();
-      setMessage(result.message);
+      setMessage(translateSystemMessage(result.message, locale));
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "测试 Cookie 失败");
+      setMessage(presentError(error, "message.cookieTestFailed"));
     } finally {
       setCookieTesting(false);
     }
@@ -303,306 +369,566 @@ export default function App() {
   return (
     <main className="app">
       <section className="workspace">
-        <header className="topbar">
-          <div>
-            <h1>哔评录</h1>
-            <p>只采集公开可访问视频的一级评论，遇到鉴权或风控信号会停止任务。</p>
-          </div>
-        </header>
+        <DashboardHeader
+          tasks={tasks.length}
+          batches={batches.length}
+          credentialStatus={settings ? cookieSourceText[settings.bili_cookie_source] : t("app.loading")}
+          credentialTone={settings?.bili_cookie_configured ? "success" : "warning"}
+        />
 
-        <section className="panel credential-panel">
-          <div className="credential-status">
-            <div>
-              <h2>访问凭据</h2>
-              <p>状态：{settings ? cookieSourceText[settings.bili_cookie_source] : "加载中"}</p>
-            </div>
-            <div className="credential-actions">
-              <button
-                type="button"
-                onClick={handleTestCookie}
-                disabled={cookieTesting || !settings?.bili_cookie_configured}
-              >
-                {cookieTesting ? "测试中" : "测试"}
-              </button>
-              <button
-                type="button"
-                onClick={handleClearCookie}
-                disabled={cookieLoading || !settings?.bili_cookie_configured || settings.bili_cookie_source === "env"}
-              >
-                清除
-              </button>
-            </div>
-          </div>
-          <form className="credential-form" onSubmit={handleSaveCookie}>
-            <label className="field cookie-field">
-              <span>B 站 Cookie</span>
-              <textarea
-                value={cookieInput}
-                onChange={(event) => setCookieInput(event.target.value)}
-                placeholder="SESSDATA=...; bili_jct=...; DedeUserID=..."
-                rows={3}
-              />
-            </label>
-            <button className="primary" type="submit" disabled={cookieLoading || !cookieInput.trim()}>
-              {cookieLoading ? "保存中" : "保存"}
-            </button>
-          </form>
-        </section>
-
-        <form className="panel form" onSubmit={handleSubmit}>
-          <label className="field wide">
-            <span>视频 URL 或 BV 号</span>
-            <input
-              value={videoInput}
-              onChange={(event) => setVideoInput(event.target.value)}
-              placeholder="https://www.bilibili.com/video/BV... 或 BV..."
-              required
-            />
-          </label>
-          <label className="field">
-            <span>最大评论数</span>
-            <input
-              type="number"
-              min={0}
-              value={maxComments}
-              onChange={(event) => setMaxComments(Number(event.target.value))}
-            />
-            <small>0 表示全部</small>
-          </label>
-          <label className="field">
-            <span>排序</span>
-            <select value={sortMode} onChange={(event) => setSortMode(event.target.value as SortMode)}>
-              <option value="time">按时间</option>
-              <option value="hot">按热度</option>
-            </select>
-          </label>
-          <label className="field">
-            <span>接口策略</span>
-            <select
-              value={commentApiStrategy}
-              onChange={(event) => setCommentApiStrategy(event.target.value as CommentApiStrategy)}
+        <div className="dashboard-grid">
+          <section className="primary-stack">
+            <SectionCard
+              step="Step 01"
+              title={t("credential.title")}
+              description={`${t("credential.status")}: ${settings ? cookieSourceText[settings.bili_cookie_source] : t("app.loading")}`}
+              actions={
+                settings?.bili_cookie_configured ? (
+                  <>
+                    <ActionButton
+                      type="button"
+                      variant="secondary"
+                      onClick={handleTestCookie}
+                      disabled={cookieTesting}
+                    >
+                      {cookieTesting ? t("credential.testing") : t("credential.test")}
+                    </ActionButton>
+                    <ActionButton
+                      type="button"
+                      variant="ghost"
+                      onClick={handleClearCookie}
+                      disabled={cookieLoading || settings.bili_cookie_source === "env"}
+                    >
+                      {t("credential.clear")}
+                    </ActionButton>
+                  </>
+                ) : null
+              }
             >
-              <option value="auto">自动</option>
-              <option value="legacy_first">旧接口优先</option>
-            </select>
-          </label>
-          <label className="field">
-            <span>请求间隔秒</span>
-            <input
-              type="number"
-              min={1}
-              value={intervalSeconds}
-              onChange={(event) => setIntervalSeconds(Number(event.target.value))}
-            />
-          </label>
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={anonymizeAuthor}
-              onChange={(event) => setAnonymizeAuthor(event.target.checked)}
-            />
-            <span>匿名化作者</span>
-          </label>
-          <button className="primary" type="submit" disabled={loading}>
-            {loading ? "创建中" : "开始采集"}
-          </button>
-        </form>
-
-        <form className="panel batch-form" onSubmit={handleBatchSubmit}>
-          <div className="batch-head">
-            <div>
-              <h2>批量创建</h2>
-              <p>每行一个视频 URL 或 BV 号，自动去重后进入队列。</p>
-            </div>
-            <button className="primary" type="submit" disabled={batchLoading || parsedBatchInput.errors.length > 0}>
-              {batchLoading ? "创建中" : "创建批次"}
-            </button>
-          </div>
-          <label className="field">
-            <span>批次名称</span>
-            <input value={batchName} onChange={(event) => setBatchName(event.target.value)} placeholder="可选" />
-          </label>
-          <label className="field">
-            <span>批次间隔秒</span>
-            <input
-              type="number"
-              min={2}
-              value={batchIntervalSeconds}
-              onChange={(event) => setBatchIntervalSeconds(Number(event.target.value))}
-            />
-          </label>
-          <label className="field">
-            <span>最大并发</span>
-            <select value={maxConcurrency} onChange={(event) => setMaxConcurrency(Number(event.target.value))}>
-              <option value={1}>1 串行</option>
-              <option value={2}>2</option>
-            </select>
-          </label>
-          <label className="field textarea-field">
-            <span>批量输入</span>
-            <textarea
-              value={batchInput}
-              onChange={(event) => setBatchInput(event.target.value)}
-              placeholder={"BV...\nhttps://www.bilibili.com/video/BV..."}
-              rows={6}
-            />
-          </label>
-          <div className="batch-preview">
-            <strong>待创建 {parsedBatchInput.bvids.length} 个任务</strong>
-            {parsedBatchInput.bvids.length > 0 && (
-              <div className="tag-list">
-                {parsedBatchInput.bvids.map((bvid) => (
-                  <span className="tag" key={bvid}>
-                    {bvid}
+              {settings?.bili_cookie_configured ? (
+                <div className="credential-ready" role="status">
+                  <span className="credential-ready-icon" aria-hidden="true">
+                    ✓
                   </span>
-                ))}
-              </div>
-            )}
-            {parsedBatchInput.duplicates.length > 0 && (
-              <p>已去重：{Array.from(new Set(parsedBatchInput.duplicates)).join("、")}</p>
-            )}
-            {parsedBatchInput.errors.length > 0 && (
-              <div className="error-list">
-                {parsedBatchInput.errors.map((error) => (
-                  <span key={`${error.line}-${error.value}`}>
-                    第 {error.line} 行无法识别：{error.value}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        </form>
-
-        {message && <div className="notice">{message}</div>}
-
-        <section className="grid">
-          <div className="panel tasks">
-            <div className="panel-title">
-              <div>
-                <h2>任务列表</h2>
-                <p>{batchFilterId ? `按批次 #${batchFilterId} 筛选` : "全部任务"}</p>
-              </div>
-              <div className="task-toolbar">
-                <select
-                  value={batchFilterId ?? ""}
-                  onChange={(event) => setBatchFilterId(event.target.value ? Number(event.target.value) : null)}
-                >
-                  <option value="">全部批次</option>
-                  {batches.map((batch) => (
-                    <option value={batch.id} key={batch.id}>
-                      #{batch.id} {batch.name}
-                    </option>
-                  ))}
-                </select>
-                <button type="button" onClick={() => refreshTasks()}>
-                  刷新
-                </button>
-              </div>
-            </div>
-            {batchDetail && (
-              <div className="batch-detail">
-                <div className="batch-stats">
-                  <span>总数 {batchDetail.total_count}</span>
-                  <span>成功 {batchDetail.success_count}</span>
-                  <span>失败 {batchDetail.failed_count}</span>
-                  <span>停止 {batchDetail.stopped_count}</span>
+                  <div>
+                    <strong>{t("credential.ready")}</strong>
+                    <p>
+                      {t("credential.currentSource")}: {cookieSourceText[settings.bili_cookie_source]}. {t("credential.private")}
+                    </p>
+                  </div>
                 </div>
-                <div className="batch-actions">
-                  <button
-                    type="button"
-                    onClick={handleStopBatch}
-                    disabled={!["pending", "running"].includes(batchDetail.status)}
-                  >
-                    停止批次
-                  </button>
-                  <a href={batchExportUrl(batchDetail.id, "csv")}>批次 CSV</a>
-                  <a href={batchExportUrl(batchDetail.id, "json")}>批次 JSON</a>
-                </div>
-              </div>
-            )}
-            <div className="task-list">
-              {tasks.length === 0 && <p className="empty">暂无任务</p>}
-              {tasks.map((task) => (
-                <button
-                  className={`task ${task.id === selectedTaskId ? "active" : ""}`}
-                  key={task.id}
-                  type="button"
-                  onClick={() => setSelectedTaskId(task.id)}
-                >
-                  <span className={`status ${task.status}`}>{statusText[task.status]}</span>
-                  <strong>{task.video?.title ?? `视频 #${task.video_id}`}</strong>
-                  <small>
-                    #{task.id} · {formatTaskProgress(task)} · {formatTime(task.created_at)}
-                  </small>
-                  <small>
-                    接口 {task.comment_api_strategy === "legacy_first" ? "旧接口优先" : "自动"}
-                    {task.error_source ? ` · 来源 ${errorSourceText[task.error_source] ?? task.error_source}` : ""}
-                  </small>
-                  {task.batch_id && <small>批次 #{task.batch_id}</small>}
-                  {task.error_message && <em>{task.error_message}</em>}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="panel comments">
-            <div className="panel-title">
-              <div>
-                <h2>评论列表</h2>
-                <p>{selectedTask ? `任务 #${selectedTask.id}，共 ${commentTotal} 条` : "请选择任务"}</p>
-                {selectedTask?.error_source && (
-                  <p>失败来源：{errorSourceText[selectedTask.error_source] ?? selectedTask.error_source}</p>
-                )}
-              </div>
-              {selectedTask && (
-                <div className="actions">
-                  <a href={exportUrl(selectedTask.id, "csv")}>CSV</a>
-                  <a href={exportUrl(selectedTask.id, "json")}>JSON</a>
-                </div>
+              ) : (
+                <form className="credential-form credential-fields-form section-form" onSubmit={handleSaveCookie}>
+                  <div className="credential-fields-grid">
+                    <label className="field">
+                      <span>SESSDATA</span>
+                      <input
+                        value={cookieFields.sessdata}
+                        onChange={(event) =>
+                          setCookieFields((fields) => updateCookieField(fields, "sessdata", event.target.value))
+                        }
+                        placeholder={t("credential.sessdataPlaceholder")}
+                        autoComplete="off"
+                      />
+                    </label>
+                    <label className="field">
+                      <span>bili_jct</span>
+                      <input
+                        value={cookieFields.biliJct}
+                        onChange={(event) =>
+                          setCookieFields((fields) => updateCookieField(fields, "biliJct", event.target.value))
+                        }
+                        placeholder={t("credential.csrfPlaceholder")}
+                        autoComplete="off"
+                      />
+                    </label>
+                    <label className="field">
+                      <span>DedeUserID</span>
+                      <input
+                        value={cookieFields.dedeUserId}
+                        onChange={(event) =>
+                          setCookieFields((fields) => updateCookieField(fields, "dedeUserId", event.target.value))
+                        }
+                        placeholder={t("credential.userPlaceholder")}
+                        autoComplete="off"
+                      />
+                    </label>
+                  </div>
+                  <label className="field cookie-extra-field">
+                    <span>{t("credential.other")}</span>
+                    <textarea
+                      value={cookieFields.extra}
+                      onChange={(event) => setCookieFields((fields) => updateCookieField(fields, "extra", event.target.value))}
+                      placeholder={t("credential.otherPlaceholder")}
+                      rows={2}
+                    />
+                  </label>
+                  <div className="credential-submit-row">
+                    <p>{t("credential.saveHelp")}</p>
+                    <ActionButton
+                      variant="primary"
+                      type="submit"
+                      disabled={cookieLoading || getMissingCookieFields(cookieFields).length > 0}
+                    >
+                      {cookieLoading ? t("credential.testing") : t("credential.testSave")}
+                    </ActionButton>
+                  </div>
+                </form>
               )}
-            </div>
-            <input
-              className="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="搜索评论关键词"
-              disabled={!selectedTask}
-            />
-            <div className="comment-list">
-              {selectedTask && comments.length === 0 && <p className="empty">暂无评论</p>}
-              {comments.map((comment) => (
-                <article className="comment" key={comment.id}>
-                  <p>{comment.message}</p>
-                  <footer>
-                    <span>{comment.author_name ?? "匿名作者"}</span>
-                    <span>赞 {comment.like_count}</span>
-                    <span>回复 {comment.reply_count}</span>
-                    <span>{formatUnixTime(comment.ctime)}</span>
-                    <span>rpid {comment.rpid}</span>
-                  </footer>
-                </article>
-              ))}
-            </div>
-            {selectedTask && commentTotal > COMMENT_PAGE_SIZE && (
-              <div className="pagination">
-                <button type="button" disabled={commentPage <= 1} onClick={() => setCommentPage((page) => page - 1)}>
-                  上一页
-                </button>
-                <span>
-                  {commentPage} / {totalCommentPages}
-                </span>
+            </SectionCard>
+
+            <SectionCard step="Step 02" title={t("task.createTitle")} description={t("task.createDescription")}>
+              <div className="mode-switch" role="tablist" aria-label={t("task.modeLabel")}>
                 <button
                   type="button"
-                  disabled={commentPage >= totalCommentPages}
-                  onClick={() => setCommentPage((page) => page + 1)}
+                  role="tab"
+                  aria-selected={collectMode === "single"}
+                  onClick={() => setCollectMode("single")}
                 >
-                  下一页
+                  {t("task.single")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={collectMode === "batch"}
+                  onClick={() => setCollectMode("batch")}
+                >
+                  {t("task.batch")}
                 </button>
               </div>
-            )}
-          </div>
-        </section>
+
+              {collectMode === "single" ? (
+                <form className="single-form section-form" onSubmit={handleSubmit}>
+                  <div className="single-input-row">
+                    <label className="field wide">
+                      <span>{t("task.videoInput")}</span>
+                      <input
+                        value={videoInput}
+                        onChange={(event) => setVideoInput(event.target.value)}
+                        placeholder={t("task.videoPlaceholder")}
+                        required
+                      />
+                    </label>
+                    <ActionButton variant="primary" type="submit" disabled={loading}>
+                      {loading ? t("task.creating") : t("task.start")}
+                    </ActionButton>
+                  </div>
+                  <CaptureSettings
+                    maxComments={maxComments}
+                    setMaxComments={setMaxComments}
+                    sortMode={sortMode}
+                    setSortMode={setSortMode}
+                    anonymizeAuthor={anonymizeAuthor}
+                    setAnonymizeAuthor={setAnonymizeAuthor}
+                  />
+                </form>
+              ) : (
+                <form className="batch-form section-form" onSubmit={handleBatchSubmit}>
+                  <div className="batch-action-row">
+                    <p>{t("batch.help")}</p>
+                    <ActionButton
+                      variant="primary"
+                      type="submit"
+                      disabled={batchLoading || parsedBatchInput.errors.length > 0}
+                    >
+                      {batchLoading ? t("task.creating") : t("batch.create")}
+                    </ActionButton>
+                  </div>
+                  <label className="field">
+                    <span>{t("batch.name")}</span>
+                    <input value={batchName} onChange={(event) => setBatchName(event.target.value)} placeholder={t("batch.optional")} />
+                  </label>
+                  <CaptureSettings
+                    maxComments={maxComments}
+                    setMaxComments={setMaxComments}
+                    sortMode={sortMode}
+                    setSortMode={setSortMode}
+                    anonymizeAuthor={anonymizeAuthor}
+                    setAnonymizeAuthor={setAnonymizeAuthor}
+                  />
+                  <div className="batch-input-grid">
+                    <label className="field textarea-field">
+                      <span>{t("batch.input")}</span>
+                      <textarea
+                        value={batchInput}
+                        onChange={(event) => setBatchInput(event.target.value)}
+                        placeholder={"BV...\nhttps://www.bilibili.com/video/BV..."}
+                        rows={7}
+                      />
+                    </label>
+                    <div className="batch-preview">
+                      <span className="preview-label">{t("batch.parsed")}</span>
+                      <strong>{locale === "en" ? `${parsedBatchInput.bvids.length} tasks ready` : `待创建 ${parsedBatchInput.bvids.length} 个任务`}</strong>
+                      {parsedBatchInput.bvids.length > 0 && (
+                        <div className="tag-list">
+                          {parsedBatchInput.bvids.map((bvid) => (
+                            <span className="tag" key={bvid}>
+                              {bvid}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {parsedBatchInput.duplicates.length > 0 && (
+                        <p>{t("batch.duplicates")}: {Array.from(new Set(parsedBatchInput.duplicates)).join(locale === "en" ? ", " : "、")}</p>
+                      )}
+                      {parsedBatchInput.errors.length > 0 && (
+                        <div className="error-list">
+                          {parsedBatchInput.errors.map((error) => (
+                            <span key={`${error.line}-${error.value}`}>
+                              {locale === "en" ? `Line ${error.line} is not recognized: ${error.value}` : `第 ${error.line} 行无法识别：${error.value}`}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </form>
+              )}
+            </SectionCard>
+
+            {message && <div className="notice">{message}</div>}
+
+            <SectionCard
+              step="Step 03"
+              title={t("results.title")}
+              description={t("results.description")}
+            >
+              <section className="results-layout">
+                <div className="results-panel tasks">
+                  <div className="panel-title">
+                    <div>
+                      <h3>{t("results.taskList")}</h3>
+                      <p>{batchFilterId ? (locale === "en" ? `Filtered by batch #${batchFilterId}` : `按批次 #${batchFilterId} 筛选`) : t("results.allTasks")}</p>
+                    </div>
+                    <div className="task-toolbar">
+                      <select
+                        value={batchFilterId ?? ""}
+                        onChange={(event) => setBatchFilterId(event.target.value ? Number(event.target.value) : null)}
+                      >
+                        <option value="">{t("batch.all")}</option>
+                        {batches.map((batch) => (
+                          <option value={batch.id} key={batch.id}>
+                            #{batch.id} {batch.name}
+                          </option>
+                        ))}
+                      </select>
+                      <ActionButton type="button" variant="secondary" onClick={() => refreshTasks()}>
+                        {t("results.refresh")}
+                      </ActionButton>
+                    </div>
+                  </div>
+                  {batchDetail && (
+                    <div className="batch-detail">
+                      <div className="batch-stats">
+                        <span>{t("batch.total")} {batchDetail.total_count}</span>
+                        <span>{t("batch.success")} {batchDetail.success_count}</span>
+                        <span>{t("batch.failed")} {batchDetail.failed_count}</span>
+                        <span>{t("batch.stopped")} {batchDetail.stopped_count}</span>
+                      </div>
+                      <div className="batch-actions">
+                        <ActionButton
+                          type="button"
+                          variant="ghost"
+                          onClick={handleStopBatch}
+                          disabled={!["pending", "running"].includes(batchDetail.status)}
+                        >
+                          {t("batch.stop")}
+                        </ActionButton>
+                        <a href={batchExportUrl(batchDetail.id, "csv")}>{locale === "en" ? "Batch CSV" : "批次 CSV"}</a>
+                        <a href={batchExportUrl(batchDetail.id, "json")}>{locale === "en" ? "Batch JSON" : "批次 JSON"}</a>
+                      </div>
+                    </div>
+                  )}
+                  <div className="task-list">
+                    {tasks.length === 0 && <EmptyState>{t("results.noTasks")}</EmptyState>}
+                    {tasks.map((task) => (
+                      <button
+                        className={`task ${task.id === selectedTaskId ? "active" : ""}`}
+                        key={task.id}
+                        type="button"
+                        onClick={() => setSelectedTaskId(task.id)}
+                      >
+                        <span className={`status ${task.status}`}>{statusText[task.status]}</span>
+                        <strong>{task.video?.title ?? (locale === "en" ? `Video #${task.video_id}` : `视频 #${task.video_id}`)}</strong>
+                        <small>
+                          #{task.id} · {formatTaskProgress(task, locale)} · {formatTime(task.created_at, locale)}
+                        </small>
+                        <small>
+                          {t("results.interface")} {task.comment_api_strategy === "legacy_first" ? t("results.legacy") : t("results.auto")}
+                          {task.error_source ? ` · ${t("results.source")} ${errorSourceText(task.error_source)}` : ""}
+                        </small>
+                        {task.batch_id && <small>{t("app.batches")} #{task.batch_id}</small>}
+                        {task.error_message && <em>{translateSystemMessage(task.error_message, locale)}</em>}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="results-panel comments">
+                  <div className="panel-title">
+                    <div>
+                      <h3>{t("results.comments")}</h3>
+                      <p>{selectedTask ? (locale === "en" ? `Task #${selectedTask.id} · ${commentTotal} comments` : `任务 #${selectedTask.id}，共 ${commentTotal} 条`) : t("results.chooseTask")}</p>
+                      {selectedTask?.error_source && (
+                        <p>{t("results.failureSource")}: {errorSourceText(selectedTask.error_source)}</p>
+                      )}
+                    </div>
+                    {selectedTask && (
+                      <div className="actions">
+                        <a href={exportUrl(selectedTask.id, "csv")}>CSV</a>
+                        <a href={exportUrl(selectedTask.id, "json")}>JSON</a>
+                      </div>
+                    )}
+                  </div>
+                  <input
+                    className="search"
+                    value={search}
+                    onChange={(event) => setSearch(event.target.value)}
+                    placeholder={t("results.search")}
+                    disabled={!selectedTask}
+                  />
+                  <div className="comment-list">
+                    {selectedTask && comments.length === 0 && <EmptyState>{t("results.noComments")}</EmptyState>}
+                    {!selectedTask && <EmptyState>{t("results.chooseTaskHelp")}</EmptyState>}
+                    {comments.map((comment) => (
+                      <article className="comment" key={comment.id}>
+                        <p>{comment.message}</p>
+                        <footer>
+                          <span>{comment.author_name ?? t("results.anonymous")}</span>
+                          <span>{t("results.likes")} {comment.like_count}</span>
+                          <span>{t("results.replies")} {comment.reply_count}</span>
+                          <span>{formatUnixTime(comment.ctime, locale)}</span>
+                          <span>rpid {comment.rpid}</span>
+                        </footer>
+                      </article>
+                    ))}
+                  </div>
+                  {selectedTask && commentTotal > COMMENT_PAGE_SIZE && (
+                    <div className="pagination">
+                      <ActionButton
+                        type="button"
+                        variant="secondary"
+                        disabled={commentPage <= 1}
+                        onClick={() => setCommentPage((page) => page - 1)}
+                      >
+                        {t("results.previous")}
+                      </ActionButton>
+                      <span>
+                        {commentPage} / {totalCommentPages}
+                      </span>
+                      <ActionButton
+                        type="button"
+                        variant="secondary"
+                        disabled={commentPage >= totalCommentPages}
+                        onClick={() => setCommentPage((page) => page + 1)}
+                      >
+                        {t("results.next")}
+                      </ActionButton>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </SectionCard>
+          </section>
+
+          <aside className="guide-sidebar">
+            <QuickGuide />
+          </aside>
+        </div>
       </section>
+      <footer className="developer-footer">
+        <span>{t("footer.developer")}</span>
+        <span>{t("footer.wechat")}</span>
+        <span>{t("footer.email")}</span>
+      </footer>
     </main>
+  );
+}
+
+function DashboardHeader({
+  tasks,
+  batches,
+  credentialStatus,
+  credentialTone
+}: {
+  tasks: number;
+  batches: number;
+  credentialStatus: string;
+  credentialTone: "success" | "warning";
+}) {
+  const { locale, setLocale, t } = useI18n();
+  return (
+    <header className="dashboard-header">
+      <div>
+        <h1>{t("app.title")}</h1>
+        <p>{t("app.summary")}</p>
+      </div>
+      <div className="header-side">
+        <div className="locale-switch" role="group" aria-label={t("locale.label")}>
+          <button type="button" aria-pressed={locale === "en"} onClick={() => setLocale("en")}>EN</button>
+          <button type="button" aria-pressed={locale === "zh-CN"} onClick={() => setLocale("zh-CN")}>中文</button>
+        </div>
+        <div className="status-row" aria-label={t("app.overview")}>
+          <StatusBadge label={t("app.tasks")} value={tasks} />
+          <StatusBadge label={t("app.batches")} value={batches} />
+          <StatusBadge label={t("app.credentials")} value={credentialStatus} tone={credentialTone} />
+        </div>
+      </div>
+    </header>
+  );
+}
+
+function StatusBadge({
+  label,
+  value,
+  tone = "neutral"
+}: {
+  label: string;
+  value: number | string;
+  tone?: "neutral" | "success" | "warning";
+}) {
+  return (
+    <span className="status-badge" data-tone={tone}>
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </span>
+  );
+}
+
+function SectionCard({
+  step,
+  title,
+  description,
+  actions,
+  children
+}: {
+  step: string;
+  title: string;
+  description?: string;
+  actions?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="section-card">
+      <div className="section-card-header">
+        <div>
+          <StepLabel>{step}</StepLabel>
+          <h2>{title}</h2>
+          {description && <p>{description}</p>}
+        </div>
+        {actions && <div className="section-actions">{actions}</div>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function StepLabel({ children }: { children: ReactNode }) {
+  return <span className="step-label">{children}</span>;
+}
+
+function ActionButton({
+  variant = "secondary",
+  className = "",
+  children,
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+  variant?: "primary" | "secondary" | "ghost";
+}) {
+  return (
+    <button className={`action-button ${variant} ${className}`.trim()} {...props}>
+      {children}
+    </button>
+  );
+}
+
+function QuickGuide() {
+  const { t } = useI18n();
+  const tutorialSteps = [
+    { title: t("guide.step1Title"), body: t("guide.step1Body") },
+    { title: t("guide.step2Title"), body: t("guide.step2Body") },
+    { title: t("guide.step3Title"), body: t("guide.step3Body") },
+    { title: t("guide.step4Title"), body: t("guide.step4Body") },
+    { title: t("guide.step5Title"), body: t("guide.step5Body") },
+  ];
+  return (
+    <div className="guide-stack">
+      <section className="guide-card">
+        <StepLabel>{t("guide.label")}</StepLabel>
+        <h2>{t("guide.title")}</h2>
+        <ol>
+          {tutorialSteps.map((step, index) => (
+            <li key={step.title}>
+              <span>{String(index + 1).padStart(2, "0")}</span>
+              <div>
+                <strong>{step.title}</strong>
+                <p>{step.body}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </section>
+      <section className="guide-card subtle">
+        <StepLabel>{t("guide.caution")}</StepLabel>
+        <h2>{t("guide.cautionTitle")}</h2>
+        <ul>
+          <li>{t("guide.note1")}</li>
+          <li>{t("guide.note2")}</li>
+          <li>{t("guide.note3")}</li>
+          <li>{t("guide.note4")}</li>
+        </ul>
+      </section>
+    </div>
+  );
+}
+
+function EmptyState({ children }: { children: ReactNode }) {
+  return <p className="empty-state">{children}</p>;
+}
+
+function CaptureSettings({
+  maxComments,
+  setMaxComments,
+  sortMode,
+  setSortMode,
+  anonymizeAuthor,
+  setAnonymizeAuthor
+}: {
+  maxComments: number;
+  setMaxComments(value: number): void;
+  sortMode: SortMode;
+  setSortMode(value: SortMode): void;
+  anonymizeAuthor: boolean;
+  setAnonymizeAuthor(value: boolean): void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="settings-strip" aria-label={t("settings.label")}>
+      <label className="field metric-field">
+        <span>{t("settings.maximum")}</span>
+        <input
+          type="number"
+          min={0}
+          value={maxComments}
+          onChange={(event) => setMaxComments(Number(event.target.value))}
+        />
+        <small>{t("settings.zeroAll")}</small>
+      </label>
+      <label className="field">
+        <span>{t("settings.sort")}</span>
+        <select value={sortMode} onChange={(event) => setSortMode(event.target.value as SortMode)}>
+          <option value="time">{t("settings.time")}</option>
+          <option value="hot">{t("settings.hot")}</option>
+        </select>
+      </label>
+      <label className="toggle-field">
+        <input
+          type="checkbox"
+          checked={anonymizeAuthor}
+          onChange={(event) => setAnonymizeAuthor(event.target.checked)}
+        />
+        <span>{t("settings.anonymize")}</span>
+      </label>
+    </div>
   );
 }

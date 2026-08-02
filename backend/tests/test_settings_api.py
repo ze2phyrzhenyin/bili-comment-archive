@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.bili_client import VideoInfo
+from app.bili_client import NavStatus, VideoInfo
 from app.database import Base, get_db
 from app.main import app
 from app.runtime_settings import clear_runtime_bili_cookie
@@ -58,6 +58,48 @@ def test_settings_rejects_cookie_with_newline(monkeypatch) -> None:
             assert response.status_code == 400
     finally:
         clear_runtime_bili_cookie()
+
+
+def test_candidate_cookie_test_does_not_persist(monkeypatch) -> None:
+    monkeypatch.delenv("BILI_COOKIE", raising=False)
+    clear_runtime_bili_cookie()
+    seen_cookies: list[str | None] = []
+
+    class FakeBiliClient:
+        def __init__(self, cookie: str | None = None) -> None:
+            seen_cookies.append(cookie)
+
+        async def __aenter__(self) -> "FakeBiliClient":
+            return self
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+        async def get_nav_status(self) -> NavStatus:
+            return NavStatus(is_login=True, uname="tester")
+
+    monkeypatch.setattr(main_module, "BiliClient", FakeBiliClient)
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/settings/bili-cookie/test",
+                json={"cookie": "SESSDATA=candidate; bili_jct=csrf; DedeUserID=123"},
+            )
+            assert response.status_code == 200
+            assert response.json() == {
+                "ok": True,
+                "message": "Cookie 可访问接口，当前处于登录状态",
+                "is_login": True,
+            }
+
+            response = client.get("/api/settings")
+            assert response.status_code == 200
+            assert response.json() == {"bili_cookie_configured": False, "bili_cookie_source": "none"}
+    finally:
+        clear_runtime_bili_cookie()
+
+    assert seen_cookies == ["SESSDATA=candidate; bili_jct=csrf; DedeUserID=123"]
 
 
 def test_create_task_uses_runtime_cookie_snapshot(monkeypatch, tmp_path) -> None:

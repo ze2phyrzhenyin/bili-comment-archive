@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
@@ -22,7 +22,13 @@ from app.exporter import (
 )
 from app.models import Batch, Comment, CrawlTask, Video, utc_now
 from app.repository import get_or_create_placeholder_video, upsert_video_info
-from app.runtime_settings import clear_runtime_bili_cookie, get_bili_cookie, get_bili_cookie_status, set_runtime_bili_cookie
+from app.runtime_settings import (
+    clear_runtime_bili_cookie,
+    get_bili_cookie,
+    get_bili_cookie_status,
+    set_runtime_bili_cookie,
+    validate_bili_cookie,
+)
 from app.schemas import (
     BatchDetailOut,
     BatchOut,
@@ -34,6 +40,7 @@ from app.schemas import (
     SetBiliCookieRequest,
     SettingsOut,
     TaskOut,
+    TestBiliCookieRequest,
 )
 
 
@@ -70,6 +77,10 @@ def _settings_response() -> SettingsOut:
     return SettingsOut(bili_cookie_configured=status.configured, bili_cookie_source=status.source)
 
 
+def _comment_order_by() -> tuple[object, object, object]:
+    return (Comment.ctime.is_(None).asc(), Comment.ctime.desc(), Comment.id.desc())
+
+
 @app.get("/api/settings", response_model=SettingsOut)
 def get_settings() -> SettingsOut:
     return _settings_response()
@@ -91,8 +102,14 @@ def delete_bili_cookie() -> SettingsOut:
 
 
 @app.post("/api/settings/bili-cookie/test", response_model=BiliCookieTestOut)
-async def test_bili_cookie() -> BiliCookieTestOut:
-    cookie = get_bili_cookie()
+async def test_bili_cookie(payload: TestBiliCookieRequest | None = Body(default=None)) -> BiliCookieTestOut:
+    if payload and payload.cookie is not None:
+        try:
+            cookie = validate_bili_cookie(payload.cookie)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        cookie = get_bili_cookie()
     if not cookie:
         raise HTTPException(status_code=400, detail="尚未配置 Cookie")
 
@@ -281,7 +298,7 @@ def export_batch_comments(
         .join(CrawlTask, Comment.task_id == CrawlTask.id)
         .where(CrawlTask.batch_id == batch_id)
         .options(selectinload(Comment.task), selectinload(Comment.video))
-        .order_by(Comment.task_id, Comment.ctime.desc().nullslast(), Comment.id.desc())
+        .order_by(Comment.task_id, *_comment_order_by())
     ).scalars().all()
     content = export_batch_comments_csv(comments)
     return Response(
@@ -322,7 +339,7 @@ def list_comments(
 
     total = int(db.scalar(count_stmt) or 0)
     items = db.execute(
-        stmt.order_by(Comment.ctime.desc().nullslast(), Comment.id.desc())
+        stmt.order_by(*_comment_order_by())
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).scalars().all()
@@ -338,7 +355,7 @@ def export_task_comments(
 ) -> Response:
     task = _ensure_task_exists(db, task_id)
     comments = db.execute(
-        select(Comment).where(Comment.task_id == task_id).order_by(Comment.ctime.desc().nullslast(), Comment.id.desc())
+        select(Comment).where(Comment.task_id == task_id).order_by(*_comment_order_by())
     ).scalars().all()
 
     filename = f"bili_comments_task_{task.id}.{format}"

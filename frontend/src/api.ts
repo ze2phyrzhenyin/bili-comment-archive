@@ -33,6 +33,8 @@ export interface SetBiliCookiePayload {
   cookie: string;
 }
 
+export type TestBiliCookiePayload = Partial<SetBiliCookiePayload>;
+
 export interface BiliCookieTestResult {
   ok: boolean;
   message: string;
@@ -118,7 +120,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init
   });
   if (!response.ok) {
-    let detail = `请求失败：HTTP ${response.status}`;
+    let detail = `Request failed: HTTP ${response.status}`;
     try {
       const body = (await response.json()) as { detail?: string };
       if (body.detail) detail = body.detail;
@@ -152,8 +154,11 @@ export function clearBiliCookie(): Promise<Settings> {
   return request<Settings>("/api/settings/bili-cookie", { method: "DELETE" });
 }
 
-export function testBiliCookie(): Promise<BiliCookieTestResult> {
-  return request<BiliCookieTestResult>("/api/settings/bili-cookie/test", { method: "POST" });
+export function testBiliCookie(payload?: TestBiliCookiePayload): Promise<BiliCookieTestResult> {
+  return request<BiliCookieTestResult>("/api/settings/bili-cookie/test", {
+    method: "POST",
+    body: payload ? JSON.stringify(payload) : undefined
+  });
 }
 
 export function createBatch(payload: CreateBatchPayload): Promise<BatchDetail> {
